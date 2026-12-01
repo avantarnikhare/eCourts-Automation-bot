@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import re
 import socket
@@ -29,7 +30,10 @@ logger = logging.getLogger(__name__)
 PORTAL_URL = "https://services.ecourts.gov.in/ecourtindia_v6/?code=english&lang=English"
 PORTAL_HOST = "services.ecourts.gov.in"
 MAX_PDF_BYTES = 25 * 1024 * 1024
-CAPTCHA_IMAGE_SELECTOR = 'img[src*="securimage_show.php"]'
+CAPTCHA_CONTAINER_SELECTOR = "#div_captcha_cnr"
+CAPTCHA_IMAGE_SELECTOR = (
+    f'{CAPTCHA_CONTAINER_SELECTOR} img[src*="securimage_show.php"]:visible'
+)
 CASE_DETAIL_LABELS = {
     "case number",
     "case status",
@@ -115,64 +119,75 @@ async def _find_textbox(page: Page, accessible_name: str, selector: str, label: 
     return locator
 
 
+async def _find_captcha_input(page: Page) -> Locator:
+    locator = page.locator(
+        f'{CAPTCHA_CONTAINER_SELECTOR} input[placeholder*="Captcha" i]:visible, '
+        f'{CAPTCHA_CONTAINER_SELECTOR} input[name*="captcha" i]:visible, '
+        f'{CAPTCHA_CONTAINER_SELECTOR} input[id*="captcha" i]:visible'
+    ).first
+    if await locator.count() == 0:
+        return await _find_textbox(
+            page,
+            r"Enter Captcha",
+            'input[name*="captcha" i], input[id*="captcha" i]',
+            "CAPTCHA",
+        )
+    return locator
+
+
 async def _capture_captcha(page: Page, destination: Path) -> None:
     last_error: Error | None = None
     for attempt in range(3):
         try:
             await page.wait_for_function(
                 """() => {
-                    const images = document.querySelectorAll('img[src*="securimage_show.php"]');
+                    const images = Array.from(document.querySelectorAll(
+                        '#div_captcha_cnr img[src*="securimage_show.php"]'
+                    )).filter(image => {
+                        const box = image.getBoundingClientRect();
+                        const style = getComputedStyle(image);
+                        return image.isConnected && style.display !== "none"
+                            && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+                    });
                     const image = images[images.length - 1];
-                    return Boolean(image && image.isConnected && image.complete
-                        && image.naturalWidth > 0 && image.naturalHeight > 0);
+                    return Boolean(image && image.complete && image.naturalWidth > 0
+                        && image.naturalHeight > 0);
                 }""",
                 timeout=8000,
             )
             image = page.locator(CAPTCHA_IMAGE_SELECTOR).last
             await image.wait_for(state="visible", timeout=5000)
-            await image.scroll_into_view_if_needed(timeout=5000)
-            before = await image.evaluate(
-                """element => ({
-                    src: element.currentSrc || element.src,
-                    naturalWidth: element.naturalWidth,
-                    naturalHeight: element.naturalHeight
-                })"""
-            )
-            box = await image.bounding_box()
-            if (
-                not before.get("src")
-                or before.get("naturalWidth", 0) <= 0
-                or before.get("naturalHeight", 0) <= 0
-                or box is None
-                or box["width"] <= 0
-                or box["height"] <= 0
-            ):
-                logger.warning("Latest CAPTCHA image was not ready for capture")
-            else:
-                await page.screenshot(
-                    path=str(destination),
-                    clip=box,
-                    timeout=15000,
-                    animations="disabled",
-                )
-                after = await page.locator(CAPTCHA_IMAGE_SELECTOR).last.evaluate(
-                    """element => ({
+            capture = await image.evaluate(
+                """element => {
+                    if (!element.isConnected || !element.complete
+                        || element.naturalWidth <= 0 || element.naturalHeight <= 0) {
+                        return null;
+                    }
+                    const canvas = document.createElement("canvas");
+                    canvas.width = element.naturalWidth;
+                    canvas.height = element.naturalHeight;
+                    const context = canvas.getContext("2d");
+                    if (!context) return null;
+                    context.drawImage(element, 0, 0);
+                    return {
                         src: element.currentSrc || element.src,
                         naturalWidth: element.naturalWidth,
-                        naturalHeight: element.naturalHeight
-                    })"""
-                )
-                if (
-                    after.get("src") == before.get("src")
-                    and after.get("naturalWidth", 0) > 0
-                    and after.get("naturalHeight", 0) > 0
-                    and after.get("naturalWidth") == before.get("naturalWidth")
-                    and after.get("naturalHeight") == before.get("naturalHeight")
-                    and destination.is_file()
-                    and destination.stat().st_size > 0
-                ):
+                        naturalHeight: element.naturalHeight,
+                        png: canvas.toDataURL("image/png").split(",", 2)[1]
+                    };
+                }"""
+            )
+            if not isinstance(capture, dict) or not capture.get("src"):
+                logger.warning("Latest CAPTCHA image was not ready for capture")
+            else:
+                try:
+                    image_bytes = base64.b64decode(capture.get("png", ""), validate=True)
+                except (ValueError, TypeError):
+                    image_bytes = b""
+                if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    destination.write_bytes(image_bytes)
                     return
-                logger.warning("CAPTCHA image changed while its screenshot was being captured")
+                logger.warning("Latest CAPTCHA image could not be encoded")
         except Error as exc:
             last_error = exc
             logger.warning(
@@ -205,7 +220,7 @@ async def _refresh_portal_captcha(page: Page) -> None:
             )
 
         refresh_button = page.locator(
-            '#div_captcha_cnr a[title="Refresh Image"]'
+            f'{CAPTCHA_CONTAINER_SELECTOR} a[title="Refresh Image"]'
         ).first
         if await refresh_button.count() == 0:
             raise SearchFailure(
@@ -215,9 +230,16 @@ async def _refresh_portal_captcha(page: Page) -> None:
         await refresh_button.click(timeout=10000)
         await page.wait_for_function(
             """previousSource => {
-                const images = document.querySelectorAll('img[src*="securimage_show.php"]');
+                const images = Array.from(document.querySelectorAll(
+                    '#div_captcha_cnr img[src*="securimage_show.php"]'
+                )).filter(image => {
+                    const box = image.getBoundingClientRect();
+                    const style = getComputedStyle(image);
+                    return image.isConnected && style.display !== "none"
+                        && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+                });
                 const image = images[images.length - 1];
-                return Boolean(image && image.isConnected
+                return Boolean(image
                     && image.getAttribute("src") !== previousSource
                     && image.complete && image.naturalWidth > 0 && image.naturalHeight > 0);
             }""",
@@ -491,12 +513,7 @@ async def run_search(job_id: uuid.UUID, cnr: str) -> None:
                     'input[name*="cnr" i], input[id*="cnr" i], input[placeholder*="CNR" i]',
                     "CNR",
                 )
-                captcha_input = await _find_textbox(
-                    page,
-                    r"Enter Captcha",
-                    'input[name*="captcha" i], input[id*="captcha" i]',
-                    "CAPTCHA",
-                )
+                captcha_input = await _find_captcha_input(page)
                 await cnr_input.fill(cnr)
                 await _capture_captcha(page, temporary_captcha_path)
                 temporary_captcha_path.replace(captcha_path)

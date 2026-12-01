@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from app.automation import (
     SearchFailure,
     captcha_sessions,
     _failure_details,
+    _find_captcha_input,
     _invalid_cnr_message,
     _require_windows_proactor_loop,
     _capture_captcha,
@@ -37,9 +39,9 @@ class CaptchaRequestTests(unittest.TestCase):
         request = CaptchaRequest(answer="A1B2C3", captcha_token=uuid.uuid4())
         self.assertEqual(request.answer, "A1B2C3")
 
-    def test_trims_and_uppercases_answer_before_validation(self) -> None:
+    def test_trims_answer_without_changing_its_case(self) -> None:
         request = CaptchaRequest(answer=" ab12cd ", captcha_token=uuid.uuid4())
-        self.assertEqual(request.answer, "AB12CD")
+        self.assertEqual(request.answer, "ab12cd")
 
     def test_rejects_answers_with_other_lengths(self) -> None:
         for answer in ("A1B2C", "A1B2C3D", " ab12c "):
@@ -284,6 +286,31 @@ class BackgroundSearchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
+    captcha_png = b"\x89PNG\r\n\x1a\ncaptcha-fixture"
+
+    async def test_captcha_input_is_scoped_to_the_cnr_form(self) -> None:
+        class FakeLocator:
+            first = None
+
+            def __init__(self) -> None:
+                self.first = self
+
+            async def count(self) -> int:
+                return 1
+
+        class FakePage:
+            selector = ""
+
+            def locator(self, selector):
+                self.selector = selector
+                return FakeLocator()
+
+        page = FakePage()
+        await _find_captcha_input(page)
+
+        self.assertIn("#div_captcha_cnr", page.selector)
+        self.assertIn(":visible", page.selector)
+
     async def test_refresh_request_signals_only_the_current_token(self) -> None:
         job_id = uuid.uuid4()
         token = uuid.uuid4()
@@ -324,7 +351,7 @@ class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
             clicked_refresh = False
 
             def locator(self, selector):
-                if selector.startswith("#div_captcha_cnr"):
+                if selector == '#div_captcha_cnr a[title="Refresh Image"]':
                     self.refresh_selector = selector
                     return type("Buttons", (), {"first": FakeButton(self)})()
                 return type("Images", (), {"last": FakeImage(self)})()
@@ -400,15 +427,12 @@ class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
                     "src": "https://portal.invalid/captcha?fresh=1",
                     "naturalWidth": 140,
                     "naturalHeight": 45,
+                    "png": base64.b64encode(CaptchaCaptureTests.captcha_png).decode("ascii"),
                 }
-
-            async def bounding_box(self):
-                return {"x": 1, "y": 2, "width": 140, "height": 45}
 
         class FakePage:
             def __init__(self) -> None:
                 self.locator_calls = 0
-                self.screenshot_calls = 0
 
             async def wait_for_function(self, *_args, **_kwargs) -> None:
                 return None
@@ -417,10 +441,6 @@ class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
                 self.locator_calls += 1
                 image = FakeImage(fail=self.locator_calls == 1)
                 return type("Images", (), {"last": image})()
-
-            async def screenshot(self, *, path, **_kwargs) -> None:
-                self.screenshot_calls += 1
-                Path(path).write_bytes(b"latest-captcha")
 
             async def wait_for_timeout(self, _milliseconds) -> None:
                 return None
@@ -431,47 +451,38 @@ class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
             await _capture_captcha(page, destination)
 
             self.assertTrue(destination.is_file())
-            self.assertEqual(destination.read_bytes(), b"latest-captcha")
-            self.assertEqual(page.locator_calls, 3)
-            self.assertEqual(page.screenshot_calls, 1)
+            self.assertEqual(destination.read_bytes(), self.captcha_png)
+            self.assertEqual(page.locator_calls, 2)
 
-    async def test_image_replaced_during_screenshot_is_captured_again(self) -> None:
+    async def test_image_replaced_before_capture_retries_latest_image(self) -> None:
         class FakeImage:
-            def __init__(self, src: str) -> None:
-                self.src = src
+            def __init__(self, attempt: int) -> None:
+                self.attempt = attempt
 
             async def wait_for(self, **_kwargs) -> None:
                 return None
 
-            async def scroll_into_view_if_needed(self, **_kwargs) -> None:
-                return None
-
             async def evaluate(self, _expression):
-                return {"src": self.src, "naturalWidth": 140, "naturalHeight": 45}
-
-            async def bounding_box(self):
-                return {"x": 1, "y": 2, "width": 140, "height": 45}
+                if self.attempt == 1:
+                    return None
+                return {
+                    "src": "https://portal.invalid/captcha?fresh=2",
+                    "naturalWidth": 140,
+                    "naturalHeight": 45,
+                    "png": base64.b64encode(CaptchaCaptureTests.captcha_png).decode("ascii"),
+                }
 
         class FakePage:
             def __init__(self) -> None:
                 self.locator_calls = 0
-                self.screenshot_calls = 0
 
             async def wait_for_function(self, *_args, **_kwargs) -> None:
                 return None
 
             def locator(self, _selector):
                 self.locator_calls += 1
-                if self.locator_calls == 1:
-                    src = "https://portal.invalid/captcha?old=1"
-                else:
-                    src = "https://portal.invalid/captcha?fresh=2"
-                image = FakeImage(src)
+                image = FakeImage(self.locator_calls)
                 return type("Images", (), {"last": image})()
-
-            async def screenshot(self, *, path, **_kwargs) -> None:
-                self.screenshot_calls += 1
-                Path(path).write_bytes(f"captcha-{self.screenshot_calls}".encode())
 
             async def wait_for_timeout(self, _milliseconds) -> None:
                 return None
@@ -481,9 +492,8 @@ class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
             page = FakePage()
             await _capture_captcha(page, destination)
 
-            self.assertEqual(destination.read_bytes(), b"captcha-2")
-            self.assertEqual(page.locator_calls, 4)
-            self.assertEqual(page.screenshot_calls, 2)
+            self.assertEqual(destination.read_bytes(), self.captcha_png)
+            self.assertEqual(page.locator_calls, 2)
 
 
 if __name__ == "__main__":

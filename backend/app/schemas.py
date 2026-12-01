@@ -9,14 +9,14 @@ class SearchRequest(BaseModel):
 
 
 class CaptchaRequest(BaseModel):
-    answer: str = Field(pattern=r"^[A-Z0-9]{6}$")
+    answer: str = Field(pattern=r"^[A-Za-z0-9]{6}$")
     captcha_token: uuid.UUID
 
     @field_validator("answer", mode="before")
     @classmethod
-    def normalize_answer(cls, value: object) -> object:
+    def trim_answer(cls, value: object) -> object:
         if isinstance(value, str):
-            return value.strip().upper()
+            return value.strip()
         return value
 
 

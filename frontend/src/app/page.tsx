@@ -102,6 +102,7 @@ export default function Home() {
   const [selectedCase, setSelectedCase] = useState<CaseRecord | null>(null);
   const [captchaAnswers, setCaptchaAnswers] = useState<Record<string, string>>({});
   const [refreshingCaptchas, setRefreshingCaptchas] = useState<Record<string, boolean>>({});
+  const [submittedCaptchaTokens, setSubmittedCaptchaTokens] = useState<Record<string, string>>({});
   const [selectedJobs, setSelectedJobs] = useState<string[]>([]);
   const [selectedCases, setSelectedCases] = useState<string[]>([]);
   const [section, setSection] = useState<Section>("overview");
@@ -111,6 +112,9 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const refreshInFlight = useRef(false);
+  const hasActiveJobs = jobs.some((job) =>
+    job.status === "queued" || job.status === "running" || job.status === "waiting_for_captcha"
+  );
 
   const refresh = useCallback(async () => {
     if (refreshInFlight.current) return;
@@ -132,18 +136,20 @@ export default function Home() {
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh();
-    }, 3500);
+    const timer = hasActiveJobs
+      ? window.setInterval(() => {
+          if (!document.hidden) void refresh();
+        }, 5000)
+      : undefined;
     const onVisibilityChange = () => {
       if (!document.hidden) void refresh();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [refresh]);
+  }, [hasActiveJobs, refresh]);
 
   async function submitSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -169,24 +175,42 @@ export default function Home() {
 
   async function sendCaptcha(job: Job) {
     setError("");
-    if (!job.captcha_token) {
+    const captchaToken = job.captcha_token;
+    if (!captchaToken || job.status !== "waiting_for_captcha") {
       setError("This CAPTCHA expired. Wait for the new challenge to load, then try again.");
       return;
     }
-    const answerKey = `${job.id}:${job.captcha_token}`;
+    if (submittedCaptchaTokens[job.id] === captchaToken) return;
+    const answerKey = `${job.id}:${captchaToken}`;
+    setSubmittedCaptchaTokens((current) => ({ ...current, [job.id]: captchaToken }));
     try {
       const response = await fetch(`${API}/jobs/${job.id}/captcha`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          answer: (captchaAnswers[answerKey] ?? "").trim().toUpperCase(),
-          captcha_token: job.captcha_token,
+          answer: (captchaAnswers[answerKey] ?? "").trim(),
+          captcha_token: captchaToken,
         }),
       });
+      if (response.status === 409) {
+        setSubmittedCaptchaTokens((current) => {
+          const next = { ...current };
+          delete next[job.id];
+          return next;
+        });
+        setError("This CAPTCHA challenge expired or was already submitted. Refreshing its status…");
+        await refresh();
+        return;
+      }
       if (!response.ok) throw await responseError(response, "Could not submit the CAPTCHA.");
       setCaptchaAnswers((current) => ({ ...current, [answerKey]: "" }));
       await refresh();
     } catch (reason) {
+      setSubmittedCaptchaTokens((current) => {
+        const next = { ...current };
+        delete next[job.id];
+        return next;
+      });
       setError(reason instanceof Error ? reason.message : "Could not submit the CAPTCHA.");
     }
   }
@@ -568,8 +592,8 @@ export default function Home() {
                                 </div>
                                 <div className="captcha-entry">
                                   <label htmlFor={`captcha-${job.id}`} className="sr-only">Six-character CAPTCHA answer</label>
-                                  <input id={`captcha-${job.id}`} value={answer} maxLength={CAPTCHA_LENGTH} pattern="[A-Z0-9]{6}" required autoComplete="off" autoCapitalize="characters" spellCheck={false} onChange={(event) => setCaptchaAnswers((current) => ({ ...current, [answerKey]: event.target.value.trim().toUpperCase() }))} />
-                                  <button disabled={!job.captcha_token || Boolean(refreshingCaptchas[job.id]) || answer.length !== CAPTCHA_LENGTH} onClick={() => void sendCaptcha(job)}>Continue <span>→</span></button>
+                                  <input id={`captcha-${job.id}`} value={answer} maxLength={CAPTCHA_LENGTH} pattern="[A-Za-z0-9]{6}" required autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setCaptchaAnswers((current) => ({ ...current, [answerKey]: event.target.value.trim() }))} />
+                                  <button disabled={!job.captcha_token || Boolean(refreshingCaptchas[job.id]) || submittedCaptchaTokens[job.id] === job.captcha_token || answer.length !== CAPTCHA_LENGTH} onClick={() => void sendCaptcha(job)}>{submittedCaptchaTokens[job.id] === job.captcha_token ? "Submitting…" : <>Continue <span>→</span></>}</button>
                                 </div>
                                 <small>Six characters · entered only by you</small>
                               </div>
