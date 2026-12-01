@@ -2,6 +2,8 @@ import sys
 
 import uvicorn
 
+from app.config import settings
+
 
 def main() -> None:
     loop = (
@@ -11,9 +13,9 @@ def main() -> None:
     )
     uvicorn.run(
         "app.main:app",
-        host="127.0.0.1",
-        port=8000,
-        reload=True,
+        host=settings.host,
+        port=settings.port,
+        reload=settings.reload,
         loop=loop,
     )
 

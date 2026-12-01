@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import re
+import socket
 import sys
+import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,6 +18,7 @@ from playwright.async_api import (
     async_playwright,
 )
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -26,6 +29,24 @@ logger = logging.getLogger(__name__)
 PORTAL_URL = "https://services.ecourts.gov.in/ecourtindia_v6/?code=english&lang=English"
 PORTAL_HOST = "services.ecourts.gov.in"
 MAX_PDF_BYTES = 25 * 1024 * 1024
+CAPTCHA_IMAGE_SELECTOR = 'img[src*="securimage_show.php"]'
+CASE_DETAIL_LABELS = {
+    "case number",
+    "case status",
+    "case title",
+    "case type",
+    "cnr number",
+    "court",
+    "court name",
+    "date of filing",
+    "decision date",
+    "district",
+    "filing number",
+    "first hearing date",
+    "petitioner",
+    "registration number",
+    "respondent",
+}
 
 
 def _require_windows_proactor_loop() -> None:
@@ -40,7 +61,7 @@ def _require_windows_proactor_loop() -> None:
 
 @dataclass
 class CaptchaSession:
-    answer: asyncio.Future[str]
+    answer: asyncio.Future[str | None]
     token: uuid.UUID
 
 
@@ -48,15 +69,35 @@ captcha_sessions: dict[uuid.UUID, CaptchaSession] = {}
 CAPTCHA_WAIT_SECONDS = 300
 
 
-async def _set_job(job_id: uuid.UUID, status: str, *, error: str | None = None,
-                   case_id: uuid.UUID | None = None) -> None:
+class SearchFailure(Exception):
+    def __init__(self, message: str, category: str) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+async def _set_job(
+    job_id: uuid.UUID,
+    status: str,
+    *,
+    error: str | None = None,
+    error_category: str | None = None,
+    technical_error: str | None = None,
+    progress: int | None = None,
+    case_id: uuid.UUID | None = None,
+) -> None:
     async with SessionLocal() as db:
         job = await db.get(AutomationJob, job_id)
         if job is not None:
             job.status = status
             job.error = error
+            job.error_category = error_category
+            job.technical_error = technical_error
+            if progress is not None:
+                job.progress = progress
             if case_id is not None:
                 job.case_id = case_id
+            if status in {"completed", "failed"}:
+                job.finished_at = datetime.now(timezone.utc)
             await db.commit()
 
 
@@ -74,52 +115,124 @@ async def _find_textbox(page: Page, accessible_name: str, selector: str, label: 
     return locator
 
 
-async def _capture_captcha(page: Page, image: Locator, destination: Path) -> None:
-    await image.wait_for(state="visible", timeout=20000)
-    await image.scroll_into_view_if_needed(timeout=10000)
-    await image.evaluate("(element) => element.decode()")
-    box = await image.bounding_box()
-    if box is None or box["width"] <= 0 or box["height"] <= 0:
-        raise RuntimeError("The official portal's CAPTCHA image is not visible.")
-
-    last_timeout: PlaywrightTimeoutError | None = None
-    for attempt in range(2):
+async def _capture_captcha(page: Page, destination: Path) -> None:
+    last_error: Error | None = None
+    for attempt in range(3):
         try:
-            await image.screenshot(
-                path=str(destination),
-                timeout=15000,
-                animations="disabled",
+            await page.wait_for_function(
+                """() => {
+                    const images = document.querySelectorAll('img[src*="securimage_show.php"]');
+                    const image = images[images.length - 1];
+                    return Boolean(image && image.isConnected && image.complete
+                        && image.naturalWidth > 0 && image.naturalHeight > 0);
+                }""",
+                timeout=8000,
             )
-            if destination.is_file() and destination.stat().st_size:
-                return
-            raise RuntimeError("The CAPTCHA screenshot was empty.")
-        except PlaywrightTimeoutError as exc:
-            last_timeout = exc
+            image = page.locator(CAPTCHA_IMAGE_SELECTOR).last
+            await image.wait_for(state="visible", timeout=5000)
+            await image.scroll_into_view_if_needed(timeout=5000)
+            before = await image.evaluate(
+                """element => ({
+                    src: element.currentSrc || element.src,
+                    naturalWidth: element.naturalWidth,
+                    naturalHeight: element.naturalHeight
+                })"""
+            )
+            box = await image.bounding_box()
+            if (
+                not before.get("src")
+                or before.get("naturalWidth", 0) <= 0
+                or before.get("naturalHeight", 0) <= 0
+                or box is None
+                or box["width"] <= 0
+                or box["height"] <= 0
+            ):
+                logger.warning("Latest CAPTCHA image was not ready for capture")
+            else:
+                await page.screenshot(
+                    path=str(destination),
+                    clip=box,
+                    timeout=15000,
+                    animations="disabled",
+                )
+                after = await page.locator(CAPTCHA_IMAGE_SELECTOR).last.evaluate(
+                    """element => ({
+                        src: element.currentSrc || element.src,
+                        naturalWidth: element.naturalWidth,
+                        naturalHeight: element.naturalHeight
+                    })"""
+                )
+                if (
+                    after.get("src") == before.get("src")
+                    and after.get("naturalWidth", 0) > 0
+                    and after.get("naturalHeight", 0) > 0
+                    and after.get("naturalWidth") == before.get("naturalWidth")
+                    and after.get("naturalHeight") == before.get("naturalHeight")
+                    and destination.is_file()
+                    and destination.stat().st_size > 0
+                ):
+                    return
+                logger.warning("CAPTCHA image changed while its screenshot was being captured")
+        except Error as exc:
+            last_error = exc
             logger.warning(
-                "CAPTCHA element screenshot timed out (attempt %s); trying again",
+                "CAPTCHA image changed during capture (attempt %s): %s",
                 attempt + 1,
+                exc,
             )
-            if attempt == 0:
-                await page.wait_for_timeout(300)
 
+        destination.unlink(missing_ok=True)
+        if attempt < 2:
+            await page.wait_for_timeout(300)
+
+    failure = SearchFailure(
+        "The portal's CAPTCHA image kept refreshing or could not be loaded. "
+        "Start a new search to request a fresh challenge.",
+        "captcha_image_error",
+    )
+    raise failure from last_error
+
+
+async def _refresh_portal_captcha(page: Page) -> None:
     try:
-        box = await image.bounding_box()
-        if box is None or box["width"] <= 0 or box["height"] <= 0:
-            raise RuntimeError("The official portal's CAPTCHA image is no longer visible.")
-        await page.screenshot(
-            path=str(destination),
-            clip=box,
-            timeout=15000,
-            animations="disabled",
+        image = page.locator(CAPTCHA_IMAGE_SELECTOR).last
+        await image.wait_for(state="visible", timeout=5000)
+        old_source = await image.get_attribute("src")
+        if not old_source:
+            raise SearchFailure(
+                "The current portal CAPTCHA image could not be identified.",
+                "captcha_refresh_error",
+            )
+
+        refresh_button = page.locator(
+            '#div_captcha_cnr a[title="Refresh Image"]'
+        ).first
+        if await refresh_button.count() == 0:
+            raise SearchFailure(
+                "The official portal did not provide a CAPTCHA refresh control.",
+                "captcha_refresh_error",
+            )
+        await refresh_button.click(timeout=10000)
+        await page.wait_for_function(
+            """previousSource => {
+                const images = document.querySelectorAll('img[src*="securimage_show.php"]');
+                const image = images[images.length - 1];
+                return Boolean(image && image.isConnected
+                    && image.getAttribute("src") !== previousSource
+                    && image.complete && image.naturalWidth > 0 && image.naturalHeight > 0);
+            }""",
+            arg=old_source,
+            timeout=20000,
+            polling=250,
         )
-        if destination.is_file() and destination.stat().st_size:
-            logger.warning("CAPTCHA captured using the page-level screenshot fallback")
-            return
-        raise RuntimeError("The CAPTCHA screenshot was empty.")
-    except PlaywrightTimeoutError as exc:
-        raise RuntimeError(
-            "The CAPTCHA image could not be captured after retries. Please start a new search."
-        ) from (last_timeout or exc)
+    except SearchFailure:
+        raise
+    except Error as exc:
+        raise SearchFailure(
+            "The official portal could not refresh the CAPTCHA. The current challenge "
+            "remains available; try again or start a new search.",
+            "captcha_refresh_error",
+        ) from exc
 
 
 def _captcha_rejection_message(body_text: str) -> str | None:
@@ -134,6 +247,136 @@ def _captcha_rejection_message(body_text: str) -> str | None:
         if rejection.search(message):
             return message[:300]
     return None
+
+
+def _invalid_cnr_message(body_text: str) -> str | None:
+    rejection = re.compile(
+        r"(?:invalid\s+(?:16\s*digit\s*)?CNR|CNR\s+(?:number\s+)?not\s+found"
+        r"|no\s+(?:case|record|data)\s+found|record\s+not\s+found)",
+        re.I,
+    )
+    for line in body_text.splitlines():
+        message = re.sub(r"\s+", " ", line).strip()
+        if rejection.search(message):
+            return message[:300]
+    return None
+
+
+async def _wait_for_case_response(page: Page, cnr: str) -> None:
+    try:
+        await page.wait_for_function(
+            """expectedCnr => {
+                const normalize = value => (value || "").replace(/\\s+/g, " ").trim();
+                const rows = Array.from(document.querySelectorAll("table tr"));
+                const labels = new Set(rows.map(row =>
+                    normalize(row.querySelector("th, td")?.innerText).toLowerCase()
+                ).filter(label =>
+                    /^(case number|case status|case title|case type|cnr number|court|court name|date of filing|decision date|district|filing number|first hearing date|petitioner|registration number|respondent)$/.test(label)
+                ));
+                const hasCnr = rows.some(row =>
+                    normalize(row.innerText).toUpperCase().includes(expectedCnr.toUpperCase())
+                );
+                const hasHistory = Array.from(document.querySelectorAll("table")).some(table => {
+                    const text = normalize(table.innerText).toLowerCase();
+                    return /business|hearing|purpose/.test(text)
+                        && table.querySelectorAll("tr").length > 1;
+                });
+                const body = document.body?.innerText || "";
+                const explicitResponse = /invalid\\s+(?:16\\s*digit\\s*)?CNR|CNR\\s+(?:number\\s+)?not\\s+found|no\\s+(?:case|record|data)\\s+found|record\\s+not\\s+found|captcha.{0,40}(?:invalid|wrong|incorrect|expired|mismatch|does not match)|(?:invalid|wrong|incorrect|expired).{0,40}captcha|enter\\s+(?:a\\s+)?valid\\s+captcha/i.test(body);
+                return labels.size >= 2 || hasCnr || hasHistory || explicitResponse;
+            }""",
+            arg=cnr,
+            timeout=25000,
+            polling=500,
+        )
+    except PlaywrightTimeoutError:
+        return
+
+
+def _has_case_data(
+    details: dict[str, str],
+    events: list[dict[str, str]],
+    cnr: str | None = None,
+) -> bool:
+    if events:
+        return True
+
+    recognized_labels = {
+        re.sub(r"\s+", " ", label).strip().lower()
+        for label, value in details.items()
+        if value.strip() and re.sub(r"\s+", " ", label).strip().lower() in CASE_DETAIL_LABELS
+    }
+    if len(recognized_labels) >= 2:
+        return True
+    return bool(
+        cnr
+        and any(
+            re.sub(r"\s+", " ", label).strip().lower() == "cnr number"
+            and value.strip().upper() == cnr.upper()
+            for label, value in details.items()
+        )
+    )
+
+
+def _validate_case_result(
+    body_text: str,
+    details: dict[str, str],
+    events: list[dict[str, str]],
+    cnr: str | None = None,
+) -> None:
+    invalid_cnr = _invalid_cnr_message(body_text)
+    if invalid_cnr:
+        raise SearchFailure(f"The portal could not find this CNR: {invalid_cnr}", "invalid_cnr")
+    if not _has_case_data(details, events, cnr):
+        normalized_body = re.sub(r"\s+", " ", body_text).strip().lower()
+        if (
+            "search menu" in normalized_body
+            and ("district and taluka courts" in normalized_body or "e-courts services" in normalized_body)
+        ):
+            message = (
+                "The portal returned its search homepage instead of case details or history. "
+                "Confirm the CNR and retry when the portal is available."
+            )
+        else:
+            message = (
+                "The portal response did not contain case details or case history. "
+                "Confirm the CNR and retry when the portal is available."
+            )
+        raise SearchFailure(
+            message,
+            "portal_response",
+        )
+
+
+def _failure_details(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, SearchFailure):
+        return exc.category, str(exc)
+    if isinstance(exc, SQLAlchemyError):
+        return "database_error", "Case data could not be saved to the database. Retry the search."
+    if isinstance(exc, (ConnectionError, socket.gaierror)):
+        return "network_error", "A network error interrupted the portal search. Check connectivity and retry."
+    if isinstance(exc, (PlaywrightTimeoutError, TimeoutError)):
+        return "portal_timeout", "The eCourts portal took too long to respond. Retry the search."
+    if isinstance(exc, Error):
+        text = str(exc).lower()
+        if any(word in text for word in ("net::", "connection", "dns", "network", "socket")):
+            return "network_error", "A network error interrupted the portal search. Check connectivity and retry."
+        return "browser_error", "The browser could not complete the portal search. Retry the search."
+    if isinstance(exc, OSError):
+        return "storage_error", "A local file could not be saved. Check storage permissions and free space, then retry."
+    return "search_error", "The search did not complete. Retry the job or review its technical details."
+
+
+async def _goto_with_retry(page: Page) -> None:
+    for attempt in range(3):
+        try:
+            await page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60000)
+            return
+        except (PlaywrightTimeoutError, Error):
+            if attempt == 2:
+                raise
+            logger.warning("eCourts portal navigation failed; retrying attempt %s", attempt + 2)
+            await asyncio.sleep(attempt + 1)
 
 
 async def _page_details(page: Page) -> tuple[str, str, str, dict[str, str], list[dict[str, str]]]:
@@ -226,17 +469,22 @@ async def run_search(job_id: uuid.UUID, cnr: str) -> None:
     captcha_path = settings.storage_path / "captchas" / f"{job_id}.png"
     temporary_captcha_path = captcha_path.with_suffix(".tmp.png")
     browser = None
+    browser_context = None
+    search_succeeded = False
+    body_text = ""
     try:
         _require_windows_proactor_loop()
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
-            page = await browser.new_page()
+            browser_context = await browser.new_context()
+            page = await browser_context.new_page()
             captcha_path.parent.mkdir(parents=True, exist_ok=True)
             loop = asyncio.get_running_loop()
             deadline = loop.time() + CAPTCHA_WAIT_SECONDS
             retry_message = None
+            retry_category = None
             while True:
-                await page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60000)
+                await _goto_with_retry(page)
                 cnr_input = await _find_textbox(
                     page,
                     r"Enter 16 digit CNR number",
@@ -249,22 +497,43 @@ async def run_search(job_id: uuid.UUID, cnr: str) -> None:
                     'input[name*="captcha" i], input[id*="captcha" i]',
                     "CAPTCHA",
                 )
-                captcha_image = page.locator('img[src*="securimage_show.php"]').first
-                if await captcha_image.count() == 0:
-                    raise RuntimeError("The official portal's CAPTCHA image was not found.")
                 await cnr_input.fill(cnr)
-                await _capture_captcha(page, captcha_image, temporary_captcha_path)
+                await _capture_captcha(page, temporary_captcha_path)
                 temporary_captcha_path.replace(captcha_path)
 
-                future = loop.create_future()
-                token = uuid.uuid4()
-                captcha_sessions[job_id] = CaptchaSession(answer=future, token=token)
-                await _set_job(job_id, "waiting_for_captcha", error=retry_message)
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError
-                answer = await asyncio.wait_for(future, timeout=remaining)
-                await _set_job(job_id, "running")
+                while True:
+                    future: asyncio.Future[str | None] = loop.create_future()
+                    token = uuid.uuid4()
+                    captcha_sessions[job_id] = CaptchaSession(answer=future, token=token)
+                    await _set_job(
+                        job_id,
+                        "waiting_for_captcha",
+                        error=retry_message,
+                        error_category=retry_category,
+                        progress=20,
+                    )
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    answer = await asyncio.wait_for(future, timeout=remaining)
+                    if answer is not None:
+                        captcha_sessions.pop(job_id, None)
+                        break
+
+                    try:
+                        await _refresh_portal_captcha(page)
+                    except SearchFailure as exc:
+                        logger.warning("CAPTCHA refresh failed for job %s: %s", job_id, exc)
+                        retry_message = str(exc)
+                        retry_category = exc.category
+                    else:
+                        retry_message = "A fresh CAPTCHA is ready. Enter the new challenge."
+                        retry_category = None
+                    await _capture_captcha(page, temporary_captcha_path)
+                    temporary_captcha_path.replace(captcha_path)
+                    deadline = loop.time() + CAPTCHA_WAIT_SECONDS
+
+                await _set_job(job_id, "running", progress=55)
 
                 await captcha_input.fill(answer)
                 search_button = page.get_by_role(
@@ -282,10 +551,10 @@ async def run_search(job_id: uuid.UUID, cnr: str) -> None:
                         raise RuntimeError("The official portal's Search button was not found.")
                     await submit.click()
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=15000)
+                    await page.wait_for_load_state("domcontentloaded", timeout=10000)
                 except PlaywrightTimeoutError:
-                    await page.wait_for_timeout(1500)
-
+                    logger.warning("eCourts response navigation timed out for job %s", job_id)
+                await _wait_for_case_response(page, cnr)
                 body_text = await page.locator("body").inner_text()
                 rejection = _captcha_rejection_message(body_text)
                 if rejection is None:
@@ -295,16 +564,14 @@ async def run_search(job_id: uuid.UUID, cnr: str) -> None:
                     f'The portal rejected the CAPTCHA ("{rejection}"). '
                     "A fresh CAPTCHA is ready; enter it to retry."
                 )
+                retry_category = "captcha_rejected"
                 deadline = loop.time() + CAPTCHA_WAIT_SECONDS
 
+            await _set_job(job_id, "running", progress=75)
             title, status, court, details, events = await _page_details(page)
-            if len(body_text.strip()) < 80:
-                response_excerpt = re.sub(r"\s+", " ", body_text).strip()[:300]
-                raise RuntimeError(
-                    "The portal returned no usable case details"
-                    + (f": {response_excerpt}" if response_excerpt else " for this CNR.")
-                )
+            _validate_case_result(body_text, details, events, cnr)
 
+            await _set_job(job_id, "running", progress=85)
             async with SessionLocal() as db:
                 case = await db.scalar(
                     select(CaseRecord)
@@ -331,21 +598,61 @@ async def run_search(job_id: uuid.UUID, cnr: str) -> None:
                 if job is not None:
                     job.status = "completed"
                     job.error = None
+                    job.error_category = None
+                    job.technical_error = None
+                    job.progress = 100
+                    job.finished_at = datetime.now(timezone.utc)
                     job.case_id = case_id
                 await db.commit()
+                search_succeeded = True
     except asyncio.TimeoutError:
         await _set_job(
             job_id,
             "failed",
             error="Timed out waiting for CAPTCHA entry. Start a new search to receive a fresh challenge.",
+            error_category="captcha_timeout",
+            technical_error=traceback.format_exc()[-8000:],
+            progress=0,
+        )
+    except SearchFailure as exc:
+        logger.warning("eCourts search job %s failed: %s", job_id, exc)
+        technical_error = f"{type(exc).__name__}: {exc}"
+        if exc.__cause__ is not None:
+            technical_error += f"\n{type(exc.__cause__).__name__}: {exc.__cause__}"
+        if exc.category == "portal_response" and body_text:
+            excerpt = re.sub(r"\s+", " ", body_text).strip()[:1000]
+            if excerpt:
+                technical_error += f"\nPortal response: {excerpt}"
+        await _set_job(
+            job_id,
+            "failed",
+            error=str(exc),
+            error_category=exc.category,
+            technical_error=technical_error,
+            progress=0,
         )
     except Exception as exc:
         logger.exception("eCourts search job %s failed", job_id)
-        await _set_job(job_id, "failed", error=str(exc)[:1000])
+        category, message = _failure_details(exc)
+        await _set_job(
+            job_id,
+            "failed",
+            error=message,
+            error_category=category,
+            technical_error=traceback.format_exc()[-8000:],
+            progress=0,
+        )
     finally:
         captcha_sessions.pop(job_id, None)
-        temporary_captcha_path.unlink(missing_ok=True)
-        captcha_path.unlink(missing_ok=True)
+        cleanup_paths = [temporary_captcha_path, captcha_path]
+        orders_dir = settings.storage_path / "orders"
+        if not search_succeeded and orders_dir.exists():
+            cleanup_paths.extend(orders_dir.glob(f"{job_id}-*.pdf"))
+        for path in cleanup_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not clean up search artifact %s", path, exc_info=True)
         if browser is not None:
             try:
                 await browser.close()
@@ -359,7 +666,15 @@ async def run_search_background(job_id: uuid.UUID, cnr: str) -> None:
     except Exception as exc:
         logger.exception("Unhandled eCourts background job failure for %s", job_id)
         try:
-            await _set_job(job_id, "failed", error=str(exc)[:1000])
+            category, message = _failure_details(exc)
+            await _set_job(
+                job_id,
+                "failed",
+                error=message,
+                error_category=category,
+                technical_error=traceback.format_exc()[-8000:],
+                progress=0,
+            )
         except Exception:
             logger.exception("Could not save failure status for eCourts job %s", job_id)
 
@@ -374,4 +689,12 @@ async def submit_captcha(job_id: uuid.UUID, answer: str, token: uuid.UUID) -> bo
     if session is None or session.token != token or session.answer.done():
         return False
     session.answer.set_result(answer)
+    return True
+
+
+def request_captcha_refresh(job_id: uuid.UUID, token: uuid.UUID) -> bool:
+    session = captcha_sessions.get(job_id)
+    if session is None or session.token != token or session.answer.done():
+        return False
+    session.answer.set_result(None)
     return True

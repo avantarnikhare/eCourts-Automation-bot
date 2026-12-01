@@ -2,15 +2,15 @@ services:
   db:
     image: postgres:16
     environment:
-      POSTGRES_DB: ecourts
-      POSTGRES_USER: ecourts
-      POSTGRES_PASSWORD: ecourts
+      POSTGRES_DB: ${POSTGRES_DB:-ecourts}
+      POSTGRES_USER: ${POSTGRES_USER:-ecourts}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecourts}
     ports:
       - "5432:5432"
     volumes:
       - ecourts-postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ecourts -d ecourts"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ecourts} -d ${POSTGRES_DB:-ecourts}"]
       interval: 5s
       timeout: 5s
       retries: 10

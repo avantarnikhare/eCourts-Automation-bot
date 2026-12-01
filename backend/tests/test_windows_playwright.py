@@ -1,18 +1,35 @@
 import asyncio
 import os
 import sys
+import tempfile
 import unittest
 import uuid
+from datetime import datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError, async_playwright
 from pydantic import ValidationError
 from uvicorn import Config
 
-from app.automation import _require_windows_proactor_loop, run_search_background
+from app.automation import (
+    CaptchaSession,
+    SearchFailure,
+    captcha_sessions,
+    _failure_details,
+    _invalid_cnr_message,
+    _require_windows_proactor_loop,
+    _capture_captcha,
+    _refresh_portal_captcha,
+    request_captcha_refresh,
+    _validate_case_result,
+    run_search_background,
+)
 from app.database import SessionLocal, engine
-from app.models import CaseEvent, CaseRecord, OrderDocument
-from app.schemas import CaptchaRequest
+from app.job_queue import _claim_next_job
+from app.models import AutomationJob, CaseEvent, CaseRecord, OrderDocument
+from app.routes import _job_response
+from app.schemas import CaptchaRefreshRequest, CaptchaRequest, DeleteRequest
 
 
 class CaptchaRequestTests(unittest.TestCase):
@@ -20,10 +37,136 @@ class CaptchaRequestTests(unittest.TestCase):
         request = CaptchaRequest(answer="A1B2C3", captcha_token=uuid.uuid4())
         self.assertEqual(request.answer, "A1B2C3")
 
+    def test_trims_and_uppercases_answer_before_validation(self) -> None:
+        request = CaptchaRequest(answer=" ab12cd ", captcha_token=uuid.uuid4())
+        self.assertEqual(request.answer, "AB12CD")
+
     def test_rejects_answers_with_other_lengths(self) -> None:
-        for answer in ("A1B2C", "A1B2C3D"):
+        for answer in ("A1B2C", "A1B2C3D", " ab12c "):
             with self.subTest(answer=answer), self.assertRaises(ValidationError):
                 CaptchaRequest(answer=answer, captcha_token=uuid.uuid4())
+
+    def test_refresh_request_requires_a_captcha_token(self) -> None:
+        request = CaptchaRefreshRequest(captcha_token=uuid.uuid4())
+        self.assertIsInstance(request.captcha_token, uuid.UUID)
+
+
+class JobQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_claim_marks_job_running_before_returning_it(self) -> None:
+        job = AutomationJob(id=uuid.uuid4(), cnr="A" * 16, status="queued")
+
+        class Result:
+            def scalar_one_or_none(self):
+                return job
+
+        class Session:
+            statement = None
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def execute(self, statement):
+                self.statement = statement
+                return Result()
+
+            async def commit(self):
+                return None
+
+        session = Session()
+        with patch("app.job_queue.SessionLocal", return_value=session):
+            claimed = await _claim_next_job()
+
+        self.assertEqual(claimed, (job.id, job.cnr))
+        self.assertEqual(job.status, "running")
+        self.assertEqual(job.progress, 5)
+        self.assertIsNotNone(job.started_at)
+        from sqlalchemy.dialects import postgresql
+
+        statement = str(session.statement.compile(dialect=postgresql.dialect()))
+        self.assertIn("FOR UPDATE SKIP LOCKED", statement)
+
+
+class JobResponseTests(unittest.TestCase):
+    def test_computed_wait_time_is_added_after_orm_validation(self) -> None:
+        now = datetime.now().astimezone()
+        job = AutomationJob(
+            id=uuid.uuid4(),
+            cnr="A" * 16,
+            status="queued",
+            error=None,
+            error_category=None,
+            technical_error=None,
+            progress=0,
+            case_id=None,
+            created_at=now,
+            started_at=None,
+            finished_at=None,
+            updated_at=now,
+        )
+
+        response = _job_response(job, queue_position=3)
+
+        self.assertEqual(response.queue_position, 3)
+        self.assertGreaterEqual(response.waiting_seconds, 0)
+        self.assertIsNotNone(response.estimated_wait_seconds)
+
+
+class FailureAndDeletionSchemaTests(unittest.TestCase):
+    def test_invalid_cnr_is_recognized_from_portal_message(self) -> None:
+        self.assertEqual(
+            _invalid_cnr_message("No case found for this CNR"),
+            "No case found for this CNR",
+        )
+        self.assertIsNone(_invalid_cnr_message("Case details loaded successfully"))
+
+    def test_empty_or_invalid_portal_results_cannot_complete(self) -> None:
+        with self.assertRaisesRegex(SearchFailure, "could not find this CNR"):
+            _validate_case_result("No case found for this CNR", {}, [])
+        with self.assertRaisesRegex(SearchFailure, "search homepage instead"):
+            _validate_case_result(
+                "e-Courts Services District and Taluka Courts Search Menu CNR Number Case Status",
+                {},
+                [],
+            )
+        with self.assertRaisesRegex(SearchFailure, "did not contain case details"):
+            _validate_case_result("A generic portal page with no extracted tables " * 4, {}, [])
+
+    def test_actual_case_fields_or_matching_cnr_are_required(self) -> None:
+        _validate_case_result(
+            "Case Type Civil Petitioner Example Respondent Example",
+            {"Case Type": "Civil", "Petitioner": "Example"},
+            [],
+        )
+        _validate_case_result(
+            "CNR Number ABCDE12345678901",
+            {"CNR Number": "ABCDE12345678901"},
+            [],
+            "ABCDE12345678901",
+        )
+        with self.assertRaises(SearchFailure):
+            _validate_case_result("A response", {"Search Menu": "CNR"}, [], "ABCDE12345678901")
+
+    def test_failure_messages_are_separate_from_technical_diagnostics(self) -> None:
+        category, message = _failure_details(SearchFailure("CNR not found.", "invalid_cnr"))
+        self.assertEqual(category, "invalid_cnr")
+        self.assertEqual(message, "CNR not found.")
+
+        category, message = _failure_details(TimeoutError())
+        self.assertEqual(category, "portal_timeout")
+        self.assertIn("portal", message.lower())
+
+        category, _message = _failure_details(OSError("disk full"))
+        self.assertEqual(category, "storage_error")
+
+    def test_delete_requires_selected_ids_or_explicit_clear_all(self) -> None:
+        self.assertEqual(DeleteRequest(ids=[uuid.uuid4()]).clear_all, False)
+        self.assertTrue(DeleteRequest(clear_all=True).clear_all)
+        for values in ({}, {"ids": [uuid.uuid4()], "clear_all": True}):
+            with self.subTest(values=values), self.assertRaises(ValidationError):
+                DeleteRequest(**values)
 
 
 @unittest.skipUnless(
@@ -120,9 +263,11 @@ class BackgroundSearchTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_search_background(job_id, "A" * 16)
 
-        set_job.assert_awaited_once_with(
-            job_id, "failed", error="browser startup failed"
-        )
+        set_job.assert_awaited_once()
+        self.assertEqual(set_job.await_args.args, (job_id, "failed"))
+        self.assertEqual(set_job.await_args.kwargs["error_category"], "search_error")
+        self.assertIn("did not complete", set_job.await_args.kwargs["error"])
+        self.assertIn("browser startup failed", set_job.await_args.kwargs["technical_error"])
 
     async def test_status_write_error_does_not_escape_background_task(self) -> None:
         with (
@@ -136,6 +281,209 @@ class BackgroundSearchTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             await run_search_background(uuid.uuid4(), "A" * 16)
+
+
+class CaptchaCaptureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_request_signals_only_the_current_token(self) -> None:
+        job_id = uuid.uuid4()
+        token = uuid.uuid4()
+        future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        captcha_sessions[job_id] = CaptchaSession(answer=future, token=token)
+        try:
+            self.assertTrue(request_captcha_refresh(job_id, token))
+            self.assertIsNone(future.result())
+            self.assertFalse(request_captcha_refresh(job_id, token))
+            self.assertFalse(request_captcha_refresh(job_id, uuid.uuid4()))
+        finally:
+            captcha_sessions.pop(job_id, None)
+
+    async def test_refresh_uses_portal_control_and_waits_for_replacement(self) -> None:
+        class FakeImage:
+            def __init__(self, page) -> None:
+                self.page = page
+
+            async def wait_for(self, **_kwargs) -> None:
+                return None
+
+            async def get_attribute(self, _name):
+                return self.page.image_source
+
+        class FakeButton:
+            def __init__(self, page) -> None:
+                self.page = page
+
+            async def count(self) -> int:
+                return 1
+
+            async def click(self, **_kwargs) -> None:
+                self.page.clicked_refresh = True
+                self.page.image_source = "fresh-challenge"
+
+        class FakePage:
+            image_source = "old-challenge"
+            clicked_refresh = False
+
+            def locator(self, selector):
+                if selector.startswith("#div_captcha_cnr"):
+                    self.refresh_selector = selector
+                    return type("Buttons", (), {"first": FakeButton(self)})()
+                return type("Images", (), {"last": FakeImage(self)})()
+
+            async def wait_for_function(self, _expression, *, arg, **_kwargs) -> None:
+                self.waited_for_source = arg
+
+        page = FakePage()
+        await _refresh_portal_captcha(page)
+
+        self.assertTrue(page.clicked_refresh)
+        self.assertEqual(page.refresh_selector, '#div_captcha_cnr a[title="Refresh Image"]')
+        self.assertEqual(page.waited_for_source, "old-challenge")
+        self.assertEqual(page.image_source, "fresh-challenge")
+
+    async def test_unloaded_captcha_image_fails_with_retryable_category(self) -> None:
+        class FakeImage:
+            async def wait_for(self, **_kwargs) -> None:
+                return None
+
+            async def scroll_into_view_if_needed(self, **_kwargs) -> None:
+                return None
+
+            async def evaluate(self, _expression):
+                return {
+                    "src": "https://portal.invalid/captcha?broken=1",
+                    "naturalWidth": 0,
+                    "naturalHeight": 0,
+                }
+
+            async def bounding_box(self):
+                return {"x": 1, "y": 2, "width": 140, "height": 45}
+
+        class FakePage:
+            screenshot_calls = 0
+
+            async def wait_for_function(self, *_args, **_kwargs) -> None:
+                return None
+
+            def locator(self, _selector):
+                return type("Images", (), {"last": FakeImage()})()
+
+            async def screenshot(self, **_kwargs) -> None:
+                self.screenshot_calls += 1
+
+            async def wait_for_timeout(self, _milliseconds) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            page = FakePage()
+            with self.assertRaises(SearchFailure) as raised:
+                await _capture_captcha(page, Path(directory) / "captcha.png")
+
+        self.assertEqual(raised.exception.category, "captcha_image_error")
+        self.assertEqual(page.screenshot_calls, 0)
+
+    async def test_detached_image_is_requeried_and_latest_image_is_captured(self) -> None:
+        class FakeImage:
+            def __init__(self, fail: bool = False) -> None:
+                self.fail = fail
+
+            async def wait_for(self, **_kwargs) -> None:
+                return None
+
+            async def scroll_into_view_if_needed(self, **_kwargs) -> None:
+                return None
+
+            async def evaluate(self, _expression):
+                if self.fail:
+                    self.fail = False
+                    raise PlaywrightError("Element is not attached to the DOM")
+                return {
+                    "src": "https://portal.invalid/captcha?fresh=1",
+                    "naturalWidth": 140,
+                    "naturalHeight": 45,
+                }
+
+            async def bounding_box(self):
+                return {"x": 1, "y": 2, "width": 140, "height": 45}
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.locator_calls = 0
+                self.screenshot_calls = 0
+
+            async def wait_for_function(self, *_args, **_kwargs) -> None:
+                return None
+
+            def locator(self, _selector):
+                self.locator_calls += 1
+                image = FakeImage(fail=self.locator_calls == 1)
+                return type("Images", (), {"last": image})()
+
+            async def screenshot(self, *, path, **_kwargs) -> None:
+                self.screenshot_calls += 1
+                Path(path).write_bytes(b"latest-captcha")
+
+            async def wait_for_timeout(self, _milliseconds) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "captcha.png"
+            page = FakePage()
+            await _capture_captcha(page, destination)
+
+            self.assertTrue(destination.is_file())
+            self.assertEqual(destination.read_bytes(), b"latest-captcha")
+            self.assertEqual(page.locator_calls, 3)
+            self.assertEqual(page.screenshot_calls, 1)
+
+    async def test_image_replaced_during_screenshot_is_captured_again(self) -> None:
+        class FakeImage:
+            def __init__(self, src: str) -> None:
+                self.src = src
+
+            async def wait_for(self, **_kwargs) -> None:
+                return None
+
+            async def scroll_into_view_if_needed(self, **_kwargs) -> None:
+                return None
+
+            async def evaluate(self, _expression):
+                return {"src": self.src, "naturalWidth": 140, "naturalHeight": 45}
+
+            async def bounding_box(self):
+                return {"x": 1, "y": 2, "width": 140, "height": 45}
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.locator_calls = 0
+                self.screenshot_calls = 0
+
+            async def wait_for_function(self, *_args, **_kwargs) -> None:
+                return None
+
+            def locator(self, _selector):
+                self.locator_calls += 1
+                if self.locator_calls == 1:
+                    src = "https://portal.invalid/captcha?old=1"
+                else:
+                    src = "https://portal.invalid/captcha?fresh=2"
+                image = FakeImage(src)
+                return type("Images", (), {"last": image})()
+
+            async def screenshot(self, *, path, **_kwargs) -> None:
+                self.screenshot_calls += 1
+                Path(path).write_bytes(f"captcha-{self.screenshot_calls}".encode())
+
+            async def wait_for_timeout(self, _milliseconds) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "captcha.png"
+            page = FakePage()
+            await _capture_captcha(page, destination)
+
+            self.assertEqual(destination.read_bytes(), b"captcha-2")
+            self.assertEqual(page.locator_calls, 4)
+            self.assertEqual(page.screenshot_calls, 2)
 
 
 if __name__ == "__main__":

@@ -69,7 +69,7 @@ if errorlevel 1 goto setup_failed
 set "DB_WAIT=0"
 
 :wait_for_db
-docker compose exec -T db pg_isready -U ecourts -d ecourts >nul 2>&1
+docker compose exec -T db sh -c "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB" >nul 2>&1
 if not errorlevel 1 goto database_ready
 set /a DB_WAIT+=1
 if %DB_WAIT% GEQ 30 goto database_timeout
