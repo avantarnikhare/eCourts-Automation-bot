@@ -1,3 +1,4 @@
+import os
 import sys
 
 import uvicorn
@@ -13,9 +14,9 @@ def main() -> None:
     )
     uvicorn.run(
         "app.main:app",
-        host=settings.host,
-        port=settings.port,
-        reload=settings.reload,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", settings.port)),
+        reload=False,
         loop=loop,
     )
 
